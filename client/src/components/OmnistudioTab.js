@@ -491,43 +491,75 @@ const OmnistudioTab = ({ onTabLoad }) => {
       setLoadingDetails(true);
       setDetailError('');
       
-      // TRY CACHED DATA FIRST (preferred method - no SOQL queries)
+      // PRIORITY 1: TRY CACHED DATA FIRST (preferred method - uses pre-built hierarchy)
       try {
-        console.log(`📦 [CACHED] Attempting to load ${componentType} "${instanceName}" from cache...`);
+        console.log(`📦 [CACHED] Attempting to load ${componentType} "${instanceName}" from cached hierarchy...`);
         const cachedResponse = await axios.get(`/api/omnistudio/${componentType}/${encodeURIComponent(instanceName)}/cached`);
         
         if (cachedResponse.data.success) {
           const details = cachedResponse.data.component;
-          console.log(`✅ [CACHED] Loaded component from cache:`, {
+          console.log(`✅ [CACHED] Successfully loaded component from cached hierarchy:`, {
             name: details.name,
             type: details.type,
             subType: details.subType,
             stepsCount: details.steps ? details.steps.length : 0,
             fullyExpanded: cachedResponse.data.fullyExpanded,
-            expandedChildrenCount: cachedResponse.data.expandedChildrenCount
+            expandedChildrenCount: cachedResponse.data.expandedChildrenCount,
+            fromCache: true
           });
           
+          // Set instance details with cached data (includes pre-built hierarchy)
           setInstanceDetails(details);
-          return; // Success with cached data, no need for SOQL query
+          return; // Success with cached hierarchy data, no SOQL query needed
         }
       } catch (cacheError) {
         console.warn(`⚠️ [CACHED] Cache miss for ${componentType} "${instanceName}":`, cacheError.response?.data?.message || cacheError.message);
+        
+        // Check if this is a "requires global load" error
+        if (cacheError.response?.data?.requiresGlobalLoad) {
+          console.log(`🔄 [CACHED] Global data not loaded, attempting to load global data first...`);
+          try {
+            // Try to load global data first
+            await axios.post('/api/omnistudio/global-data', {}, { withCredentials: true });
+            console.log(`✅ [CACHED] Global data loaded, retrying cached component request...`);
+            
+            // Retry the cached request
+            const retryResponse = await axios.get(`/api/omnistudio/${componentType}/${encodeURIComponent(instanceName)}/cached`);
+            if (retryResponse.data.success) {
+              const details = retryResponse.data.component;
+              console.log(`✅ [CACHED-RETRY] Successfully loaded component after global data load:`, {
+                name: details.name,
+                stepsCount: details.steps ? details.steps.length : 0,
+                fullyExpanded: retryResponse.data.fullyExpanded
+              });
+              setInstanceDetails(details);
+              return;
+            }
+          } catch (globalLoadError) {
+            console.warn(`⚠️ [CACHED] Failed to load global data:`, globalLoadError.message);
+          }
+        }
       }
       
-      // FALLBACK TO SOQL QUERY (only if cache fails)
-      console.log(`🔄 [FALLBACK] Loading ${componentType} "${instanceName}" via SOQL query...`);
+      // PRIORITY 2: FALLBACK TO SOQL QUERY (only if cache completely fails)
+      console.log(`🔄 [FALLBACK] Cache unavailable, falling back to SOQL query for ${componentType} "${instanceName}"...`);
       const response = await axios.get(`/api/omnistudio/${componentType}/${encodeURIComponent(instanceName)}/details`);
       
       if (response.data.success) {
         setInstanceDetails(response.data.details);
-        console.log(`📋 [OMNISTUDIO] Loaded details for ${instanceName} via API:`, response.data.details);
+        console.log(`📋 [FALLBACK] Loaded details via SOQL query:`, {
+          name: response.data.details.name,
+          stepsCount: response.data.details.steps ? response.data.details.steps.length : 0,
+          fromAPI: true
+        });
       } else {
-        setDetailError('Failed to load instance details');
+        setDetailError('Failed to load instance details from both cache and API');
         setInstanceDetails(null);
       }
     } catch (error) {
       setDetailError('Error loading details: ' + (error.response?.data?.message || error.message));
       setInstanceDetails(null);
+      console.error(`❌ [FETCH-ERROR] Failed to load ${componentType} "${instanceName}":`, error);
     } finally {
       setLoadingDetails(false);
     }

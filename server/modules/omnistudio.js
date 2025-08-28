@@ -5,6 +5,7 @@ class OmnistudioModule {
     this.orgComponentsDataCache = new Map(); // Store components per org: orgId -> componentData
     this.componentHierarchy = new Map(); // Store hierarchical relationships
     this.redisModule = redisModule; // Redis integration for persistent caching
+    this.redisEnabled = true; // Default to enabled
   }
 
   /**
@@ -23,6 +24,26 @@ class OmnistudioModule {
     console.log(`🧹 [CACHE-CLEAR-ALL] Clearing all caches`);
     this.orgComponentsDataCache.clear();
     this.componentHierarchy.clear();
+  }
+
+  /**
+   * Toggle Redis functionality on/off
+   */
+  toggleRedis(enabled) {
+    this.redisEnabled = enabled;
+    console.log(`🔄 [REDIS-TOGGLE] Redis functionality ${enabled ? 'ENABLED' : 'DISABLED'}`);
+    return this.redisEnabled;
+  }
+
+  /**
+   * Get current Redis status
+   */
+  getRedisStatus() {
+    return {
+      enabled: this.redisEnabled,
+      available: this.redisModule && this.redisModule.isAvailable(),
+      moduleExists: !!this.redisModule
+    };
   }
 
   /**
@@ -51,8 +72,8 @@ class OmnistudioModule {
 
     const orgId = req.session.salesforce.organizationId;
 
-    // 🔍 REDIS INTEGRATION: Check Redis cache first
-    if (this.redisModule && this.redisModule.isAvailable()) {
+    // 🔍 REDIS INTEGRATION: Check Redis cache first (only if enabled)
+    if (this.redisEnabled && this.redisModule && this.redisModule.isAvailable()) {
       console.log(`🔍 [REDIS-CHECK] Checking Redis cache for org ${orgId}...`);
       const cachedData = await this.redisModule.getCachedComponentData(orgId);
       
@@ -75,6 +96,8 @@ class OmnistudioModule {
       } else {
         console.log(`📭 [REDIS-MISS] No cached data found in Redis for org ${orgId}, will load from Salesforce...`);
       }
+    } else if (!this.redisEnabled) {
+      console.log('🚫 [REDIS-DISABLED] Redis functionality is disabled, loading directly from Salesforce...');
     } else {
       console.log('⚠️ [REDIS-UNAVAILABLE] Redis not available, loading directly from Salesforce...');
     }
@@ -96,8 +119,8 @@ class OmnistudioModule {
     console.log(`📊 [OMNISTUDIO] Loaded: ${integrationProcedures.length} IPs, ${omniscripts.length} Omniscripts, ${dataMappers.length} Data Mappers`);
     console.log('🔗 [OMNISTUDIO] Building hierarchical relationships...');
 
-    // Build hierarchical relationships
-    this.buildHierarchicalRelationships(integrationProcedures, omniscripts);
+    // Build hierarchical relationships using new algorithm
+    this.buildHierarchicalRelationshipsNew(integrationProcedures, omniscripts);
 
     // End timing
     const endTime = new Date();
@@ -174,8 +197,8 @@ class OmnistudioModule {
 
     this.orgComponentsDataCache.set(orgId, finalComponentData);
 
-    // 💾 REDIS INTEGRATION: Cache the component data in Redis with 2-day expiration
-    if (this.redisModule && this.redisModule.isAvailable()) {
+    // 💾 REDIS INTEGRATION: Cache the component data in Redis with 2-day expiration (only if enabled)
+    if (this.redisEnabled && this.redisModule && this.redisModule.isAvailable()) {
       console.log(`💾 [REDIS-CACHE] Saving component data to Redis for org ${orgId}...`);
       try {
         const redisCacheResult = await this.redisModule.setCachedComponentData(orgId, finalComponentData);
@@ -188,6 +211,8 @@ class OmnistudioModule {
         console.error('❌ [REDIS-CACHE] Error caching component data in Redis:', redisError.message);
         console.log('⚠️ [REDIS-CACHE] Application will continue without Redis caching...');
       }
+    } else if (!this.redisEnabled) {
+      console.log('🚫 [REDIS-DISABLED] Redis caching is disabled, skipping Redis save...');
     }
 
     console.log('🎉 [RECURSIVE-EXPANSION] Complete! All components have full recursive hierarchy.');
@@ -235,101 +260,88 @@ class OmnistudioModule {
   /**
    * Load all Integration Procedures with full details
    */
-  async loadAllIntegrationProcedures(connection) {
-    // 🛠️ CRITICAL FIX: Remove subquery that limits results to 125 instead of 536
-    // Make query identical to search query to get ALL Integration Procedures
-    const query = `
-      SELECT Id, Name, vlocity_cmt__Type__c, vlocity_cmt__SubType__c, vlocity_cmt__Version__c,
-             vlocity_cmt__ProcedureKey__c, vlocity_cmt__IsActive__c
-      FROM vlocity_cmt__OmniScript__c 
-      WHERE vlocity_cmt__IsProcedure__c=true AND vlocity_cmt__IsActive__c=true
-      ORDER BY Name ASC
-    `;
+    async loadAllIntegrationProcedures(connection, dryRun = false) {
+    const BATCH_SIZE = 50;
+    console.log(`🚀 [IP-LOADER] Starting Integration Procedure loading... Dry run: ${dryRun}`);
 
-    const result = await connection.query(query);
-    
-    console.log(`🔍 [FIXED-QUERY] loadAllIntegrationProcedures returned ${result.records.length} records (removed problematic subquery)`);
-    
-    // 🔍 DEBUG: Check if Partner_SalesOrder is now found
-    const partnerVersions = result.records.filter(r => r.Name === 'Partner_SalesOrder');
-    if (partnerVersions.length > 0) {
-      console.log(`✅ [FIXED-SUCCESS] Found ${partnerVersions.length} Partner_SalesOrder versions in loadAll:`, partnerVersions.map(p => ({ Version: p.vlocity_cmt__Version__c, Id: p.Id })));
-    } else {
-      console.log(`❌ [STILL-MISSING] Partner_SalesOrder still not found in ${result.records.length} records`);
-      const similarNames = result.records.filter(r => r.Name.toLowerCase().includes('partner') || r.Name.toLowerCase().includes('sales')).slice(0, 10).map(r => r.Name);
-      console.log(`🔍 [SIMILAR-NAMES] Components with partner or sales:`, similarNames);
-    }
-    
-    // 🔍 DEBUG: Check if Partner_SalesOrder is in the results
-    const partnerSalesOrder = result.records.find(r => r.Name === 'Partner_SalesOrder');
-    if (partnerSalesOrder) {
-      console.log(`✅ [DEBUG-LOAD] Partner_SalesOrder FOUND in loadAll query:`, {
-        Id: partnerSalesOrder.Id,
-        Name: partnerSalesOrder.Name,
-        Type: partnerSalesOrder.vlocity_cmt__Type__c,
-        SubType: partnerSalesOrder.vlocity_cmt__SubType__c,
-        Version: partnerSalesOrder.vlocity_cmt__Version__c,
-        IsActive: partnerSalesOrder.vlocity_cmt__IsActive__c,
-        IsProcedure: partnerSalesOrder.vlocity_cmt__IsProcedure__c,
-        HasDefinitions: partnerSalesOrder.vlocity_cmt__OmniScriptDefinitions__r?.records?.length || 0
-      });
-    } else {
-      console.log(`❌ [DEBUG-LOAD] Partner_SalesOrder NOT FOUND in loadAll query results (${result.records.length} total records)`);
-      console.log(`🔍 [DEBUG-LOAD] First 5 IP names:`, result.records.slice(0, 5).map(r => r.Name));
-    }
-    
-    // Process records and load definitions on-demand for better performance
-    const processedRecords = await Promise.all(result.records.map(async (record) => {
-      try {
-        // Load definitions on-demand to avoid subquery performance issues
-        const definitionsQuery = `
-          SELECT Id, Name, vlocity_cmt__Sequence__c, vlocity_cmt__Content__c
-          FROM vlocity_cmt__OmniScriptDefinition__c
-          WHERE vlocity_cmt__OmniScriptId__c = '${record.Id}'
-          ORDER BY vlocity_cmt__Sequence__c ASC
-          LIMIT 1
-        `;
-        const definitionsResult = await connection.query(definitionsQuery);
-        
-        // Simulate the original subquery structure
-        record.vlocity_cmt__OmniScriptDefinitions__r = {
-          records: definitionsResult.records || []
-        };
-        
-        const processed = this.processComponentRecord(record, 'integration-procedure');
-        
-        if (record.Name === 'Partner_SalesOrder') {
-          console.log(`✅ [FIXED-PROCESSING] Successfully processing Partner_SalesOrder:`, {
-            originalRecord: {
-              Id: record.Id,
-              Name: record.Name,
-              Type: record.vlocity_cmt__Type__c,
-              SubType: record.vlocity_cmt__SubType__c,
-              Version: record.vlocity_cmt__Version__c,
-              IsActive: record.vlocity_cmt__IsActive__c,
-              IsProcedure: record.vlocity_cmt__IsProcedure__c,
-              HasDefinitions: record.vlocity_cmt__OmniScriptDefinitions__r?.records?.length || 0
-            },
-            processedRecord: processed ? {
-              name: processed.name,
-              uniqueId: processed.uniqueId,
-              steps: processed.steps?.length || 0
-            } : 'NULL/UNDEFINED'
-          });
-        }
-        
-        return processed;
-      } catch (error) {
-        console.log(`⚠️ [PROCESSING-ERROR] Error processing ${record.Name}:`, error.message);
-        return null;
+    try {
+      // 1. Get all active IP names first
+      const nameQuery = `
+        SELECT Name 
+        FROM vlocity_cmt__OmniScript__c 
+        WHERE vlocity_cmt__IsProcedure__c = true AND vlocity_cmt__IsActive__c = true
+        GROUP BY Name
+        ORDER BY Name ASC
+      `;
+      console.log("🔍 [IP-LOADER] Fetching all active IP names...");
+      const nameResult = await connection.query(nameQuery);
+      const ipNames = nameResult.records.map(r => r.Name);
+      console.log(`✅ [IP-LOADER] Found ${ipNames.length} unique active IP names.`);
+
+      if (dryRun) {
+        return ipNames.map(name => ({ name, status: 'dry-run' }));
       }
-    }));
-    
-    const validRecords = processedRecords.filter(Boolean);
-    const finalPartner = validRecords.find(p => p && p.name === 'Partner_SalesOrder');
-    console.log(`🎯 [FIXED-FINAL] Partner_SalesOrder in final processed array: ${finalPartner ? 'FOUND with ' + finalPartner.steps.length + ' steps' : 'NOT FOUND'}`);
-    
-    return validRecords;
+
+      // 2. Process names in batches
+      const allProcessedIPs = [];
+      const failedBatches = [];
+
+      for (let i = 0; i < ipNames.length; i += BATCH_SIZE) {
+        const batchNames = ipNames.slice(i, i + BATCH_SIZE);
+        const batchNumber = (i / BATCH_SIZE) + 1;
+        console.log(`🔄 [IP-LOADER] Processing Batch ${batchNumber}/${Math.ceil(ipNames.length / BATCH_SIZE)} (${batchNames.length} IPs)`);
+
+        try {
+          const batchQuery = `
+            SELECT Id, Name, vlocity_cmt__Type__c, vlocity_cmt__SubType__c, vlocity_cmt__Version__c,
+                   vlocity_cmt__ProcedureKey__c, vlocity_cmt__IsActive__c,
+                   (SELECT Id, Name, vlocity_cmt__Sequence__c, vlocity_cmt__Content__c
+                    FROM vlocity_cmt__OmniScriptDefinitions__r
+                    ORDER BY vlocity_cmt__Sequence__c ASC)
+            FROM vlocity_cmt__OmniScript__c 
+            WHERE vlocity_cmt__IsProcedure__c = true 
+              AND vlocity_cmt__IsActive__c = true
+              AND Name IN (${batchNames.map(name => `'${name.replace(/'/g, "'")}'`).join(',')})
+            ORDER BY Name ASC
+          `;
+
+          const batchResult = await connection.query(batchQuery);
+          console.log(`  📦 [IP-LOADER] Batch ${batchNumber}: Fetched ${batchResult.records.length} records.`);
+
+          const processedInBatch = batchResult.records.map(record => {
+            try {
+              return this.processComponentRecord(record, 'integration-procedure');
+            } catch (error) {
+              console.error(`  ❌ [IP-LOADER] Error processing record ${record.Name} in batch ${batchNumber}:`, error.message);
+              return null;
+            }
+          }).filter(Boolean);
+
+          allProcessedIPs.push(...processedInBatch);
+          console.log(`  ✅ [IP-LOADER] Batch ${batchNumber} processed successfully. Total IPs so far: ${allProcessedIPs.length}`);
+
+        } catch (batchError) {
+          console.error(`❌ [IP-LOADER] FATAL: Batch ${batchNumber} failed entirely.`, batchError);
+          failedBatches.push({ batchNumber, names: batchNames, error: batchError.message });
+        }
+        // Optional: Add a small delay between batches
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+
+      if (failedBatches.length > 0) {
+        console.warn('⚠️ [IP-LOADER] Some batches failed to process. Results may be incomplete.');
+        console.warn('Failed batches:', JSON.stringify(failedBatches, null, 2));
+      }
+
+      console.log(`🎉 [IP-LOADER] Finished loading all Integration Procedures. Total processed: ${allProcessedIPs.length}/${ipNames.length}`);
+      return allProcessedIPs;
+
+    } catch (error) {
+      console.error('❌ [IP-LOADER] A critical error occurred during the IP loading process:', error);
+      // Depending on requirements, you might want to re-throw the error
+      // or return an empty array to allow the application to continue.
+      return [];
+    }
   }
 
   /**
@@ -347,8 +359,48 @@ class OmnistudioModule {
       ORDER BY Name ASC
     `;
 
-    const result = await connection.query(query);
-    return result.records.map(record => this.processComponentRecord(record, 'omniscript'));
+    console.log(`🔍 [OMNISCRIPTS] Executing query for all OmniScripts with definitions`);
+    
+    // Execute initial query and handle pagination like executeFreeSOQLQuery
+    const allRecords = [];
+    let currentResult = await connection.query(query);
+    let totalRecords = 0;
+    let batchCount = 0;
+    
+    // Add first batch of records
+    allRecords.push(...currentResult.records);
+    totalRecords = currentResult.totalSize;
+    batchCount++;
+    
+    console.log(`📦 [OMNISCRIPTS-BATCH] Batch ${batchCount}: Retrieved ${currentResult.records.length} OmniScripts`);
+    
+    // Continue fetching records if there are more
+    while (currentResult.done === false && currentResult.nextRecordsUrl) {
+      try {
+        batchCount++;
+        currentResult = await connection.queryMore(currentResult.nextRecordsUrl);
+        allRecords.push(...currentResult.records);
+        console.log(`📦 [OMNISCRIPTS-BATCH] Batch ${batchCount}: Retrieved ${currentResult.records.length} records (Total: ${allRecords.length}/${totalRecords})`);
+        
+        // Safety check to prevent infinite loops
+        if (batchCount > 100) {
+          console.warn(`⚠️ [OMNISCRIPTS-SAFETY] Safety limit reached (${batchCount} batches). Stopping pagination.`);
+          break;
+        }
+        
+        // Add a small delay between batches to prevent overwhelming the API
+        if (currentResult.nextRecordsUrl) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      } catch (error) {
+        console.error(`❌ [OMNISCRIPTS-BATCH-ERROR] Error fetching batch ${batchCount}:`, error);
+        break;
+      }
+    }
+    
+    console.log(`✅ [OMNISCRIPTS] Pagination completed. Total batches: ${batchCount}, Total records: ${allRecords.length}/${totalRecords}`);
+    
+    return allRecords.map(record => this.processComponentRecord(record, 'omniscript'));
   }
 
   /**
@@ -361,8 +413,48 @@ class OmnistudioModule {
       ORDER BY Name ASC
     `;
 
-    const result = await connection.query(query);
-    return result.records.map(record => ({
+    console.log(`🔍 [DATA-MAPPERS] Executing query for all Data Mappers`);
+    
+    // Execute initial query and handle pagination like executeFreeSOQLQuery
+    const allRecords = [];
+    let currentResult = await connection.query(query);
+    let totalRecords = 0;
+    let batchCount = 0;
+    
+    // Add first batch of records
+    allRecords.push(...currentResult.records);
+    totalRecords = currentResult.totalSize;
+    batchCount++;
+    
+    console.log(`📦 [DATA-MAPPERS-BATCH] Batch ${batchCount}: Retrieved ${currentResult.records.length} Data Mappers`);
+    
+    // Continue fetching records if there are more
+    while (currentResult.done === false && currentResult.nextRecordsUrl) {
+      try {
+        batchCount++;
+        currentResult = await connection.queryMore(currentResult.nextRecordsUrl);
+        allRecords.push(...currentResult.records);
+        console.log(`📦 [DATA-MAPPERS-BATCH] Batch ${batchCount}: Retrieved ${currentResult.records.length} records (Total: ${allRecords.length}/${totalRecords})`);
+        
+        // Safety check to prevent infinite loops
+        if (batchCount > 100) {
+          console.warn(`⚠️ [DATA-MAPPERS-SAFETY] Safety limit reached (${batchCount} batches). Stopping pagination.`);
+          break;
+        }
+        
+        // Add a small delay between batches to prevent overwhelming the API
+        if (currentResult.nextRecordsUrl) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      } catch (error) {
+        console.error(`❌ [DATA-MAPPERS-BATCH-ERROR] Error fetching batch ${batchCount}:`, error);
+        break;
+      }
+    }
+    
+    console.log(`✅ [DATA-MAPPERS] Pagination completed. Total batches: ${batchCount}, Total records: ${allRecords.length}/${totalRecords}`);
+    
+    return allRecords.map(record => ({
       id: record.Id,
       name: record.Name,
       componentType: 'data-mapper',
@@ -447,7 +539,139 @@ class OmnistudioModule {
   }
 
   /**
-   * Build hierarchical relationships between components
+   * Build hierarchical relationships between components using new algorithm
+   * 1. Loop through all IP/OS to create hierarchy purely based on definitions
+   * 2. Loop through again to append child IP/OS hierarchies
+   */
+  buildHierarchicalRelationshipsNew(integrationProcedures, omniscripts) {
+    console.log('🔗 [OMNISTUDIO] Building hierarchical relationships using NEW algorithm...');
+    
+    // Create lookup maps for quick access
+    const componentsByUniqueId = new Map();
+    const componentsByName = new Map();
+    
+    // Add all components to lookup maps
+    [...integrationProcedures, ...omniscripts].forEach(component => {
+      componentsByUniqueId.set(component.uniqueId, component);
+      componentsByName.set(component.name, component);
+    });
+
+    console.log(`📊 [HIERARCHY] Phase 1: Building basic hierarchy from definitions for ${integrationProcedures.length + omniscripts.length} components...`);
+    
+    // PHASE 1: Build hierarchy purely based on vlocity_cmt__OmniScriptDefinition__c field content
+    const allComponents = [...integrationProcedures, ...omniscripts];
+    
+    allComponents.forEach(component => {
+      if (component.steps && component.steps.length > 0) {
+        this.buildBasicHierarchyFromDefinitions(component, componentsByUniqueId, componentsByName);
+      }
+    });
+
+    console.log(`📊 [HIERARCHY] Phase 2: Appending child IP/OS hierarchies for ${allComponents.length} components...`);
+    
+    // PHASE 2: Loop through generated hierarchy and append child IP/OS hierarchies
+    allComponents.forEach(component => {
+      if (component.steps && component.steps.length > 0) {
+        this.appendChildHierarchies(component, componentsByUniqueId, componentsByName);
+      }
+    });
+
+    console.log(`✅ [HIERARCHY] New algorithm completed. Built hierarchy for ${allComponents.length} components.`);
+  }
+
+  /**
+   * Build basic hierarchy from definitions (Phase 1)
+   */
+  buildBasicHierarchyFromDefinitions(component, componentsByUniqueId, componentsByName) {
+    console.log(`🔍 [PHASE1] Building basic hierarchy for ${component.componentType}: ${component.name}`);
+    
+    if (!component.steps || component.steps.length === 0) {
+      return;
+    }
+
+    // Process each step to identify child components
+    component.steps.forEach(step => {
+      // Check for Integration Procedure references
+      if (step.integrationProcedureKey && step.integrationProcedureKey !== 'undefined' && step.integrationProcedureKey !== '') {
+        const childComponent = componentsByUniqueId.get(step.integrationProcedureKey) ||
+                             componentsByName.get(step.integrationProcedureKey);
+        
+        if (childComponent) {
+          // Mark this step as having a child component
+          step.hasChildComponent = true;
+          step.childComponentType = 'integration-procedure';
+          step.childComponentKey = step.integrationProcedureKey;
+          
+          console.log(`    🔗 [PHASE1-IP] Step "${step.name}" references child IP: "${childComponent.name}"`);
+        }
+      }
+      
+      // Check for OmniScript references
+      if (step.omniScriptKey && step.omniScriptKey !== 'undefined' && step.omniScriptKey !== '') {
+        const childComponent = componentsByUniqueId.get(step.omniScriptKey) ||
+                             componentsByName.get(step.omniScriptKey);
+        
+        if (childComponent) {
+          // Mark this step as having a child component
+          step.hasChildComponent = true;
+          step.childComponentType = 'omniscript';
+          step.childComponentKey = step.omniScriptKey;
+          
+          console.log(`    🔗 [PHASE1-OS] Step "${step.name}" references child OS: "${childComponent.name}"`);
+        }
+      }
+    });
+  }
+
+  /**
+   * Append child hierarchies (Phase 2)
+   */
+  appendChildHierarchies(component, componentsByUniqueId, componentsByName, visited = new Set()) {
+    if (visited.has(component.uniqueId)) {
+      console.warn(`    🔄 [CYCLE-DETECTED] Skipping already processed component in this path: ${component.name}`);
+      return; // Base case: stop recursion if we've already seen this component in the current path
+    }
+
+    console.log(`🔍 [PHASE2] Appending child hierarchies for ${component.componentType}: ${component.name}`);
+    visited.add(component.uniqueId); // Mark current component as visited for this path
+
+    if (!component.steps || component.steps.length === 0) {
+      visited.delete(component.uniqueId); // Un-mark before returning
+      return;
+    }
+
+    // Process each step to append child hierarchies
+    component.steps.forEach(step => {
+      if (step.hasChildComponent && step.childComponentKey) {
+        const childComponent = componentsByUniqueId.get(step.childComponentKey) ||
+                             componentsByName.get(step.childComponentKey);
+        
+        if (childComponent) {
+          // Append the child component's hierarchy to this step
+          step.childHierarchy = {
+            id: childComponent.id,
+            name: childComponent.name,
+            componentType: childComponent.componentType,
+            uniqueId: childComponent.uniqueId,
+            steps: childComponent.steps || [],
+            stepsCount: childComponent.steps ? childComponent.steps.length : 0
+          };
+          
+          console.log(`    🔗 [PHASE2-APPEND] Appended hierarchy for "${childComponent.name}" to step "${step.name}"`);
+          
+          // Recursively process child component's steps if they have their own children
+          if (childComponent.steps && childComponent.steps.length > 0) {
+            this.appendChildHierarchies(childComponent, componentsByUniqueId, componentsByName, visited);
+          }
+        }
+      }
+    });
+
+    visited.delete(component.uniqueId); // Un-mark component after processing its children
+  }
+
+  /**
+   * Build hierarchical relationships between components (legacy method - kept for compatibility)
    */
   buildHierarchicalRelationships(allComponents) {
     console.log('🔗 [OMNISTUDIO] Building hierarchical relationships...');
@@ -2674,41 +2898,37 @@ ${child.children[0].eleArray.slice(0, 3).map((item, i) =>
           'Component served from cache with fully expanded child IP hierarchy' : 
           'Component served from cache'
       });
-
     } catch (error) {
       console.error(`❌ [CACHED-COMPONENT] Error serving cached component:`, error);
       res.status(500).json({
         success: false,
-        message: 'Failed to retrieve cached component data',
-        error: error.message
+        message: 'Failed to serve cached component: ' + error.message
       });
     }
   }
 
   /**
-   * Count expanded children in a component (for debugging/info)
+   * Count expanded children in a component
    */
   countExpandedChildren(component) {
+    if (!component.steps || component.steps.length === 0) {
+      return 0;
+    }
+
     let count = 0;
     
     const countInSteps = (steps) => {
-      if (!steps) return;
-      
-      for (const step of steps) {
-        if (step.blockType === 'ip-reference' && step.hasExpandedStructure) {
+      steps.forEach(step => {
+        if (step.hasChildComponent && step.childHierarchy) {
           count++;
-          // Recursively count in child IP structure
-          if (step.childIPStructure && step.childIPStructure.steps) {
-            countInSteps(step.childIPStructure.steps);
+          // Recursively count children of children
+          if (step.childHierarchy.steps && step.childHierarchy.steps.length > 0) {
+            countInSteps(step.childHierarchy.steps);
           }
         }
-        
-        // Check sub-steps and block steps
-        if (step.subSteps) countInSteps(step.subSteps);
-        if (step.blockSteps) countInSteps(step.blockSteps);
-      }
+      });
     };
-    
+
     countInSteps(component.steps);
     return count;
   }
@@ -2757,3 +2977,4 @@ ${child.children[0].eleArray.slice(0, 3).map((item, i) =>
 }
 
 module.exports = OmnistudioModule;
+

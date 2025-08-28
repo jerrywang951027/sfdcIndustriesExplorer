@@ -8,6 +8,8 @@ const AdminConsoleTab = ({ onTabLoad }) => {
   const [sectionData, setSectionData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [redisEnabled, setRedisEnabled] = useState(true);
+  const [isTogglingRedis, setIsTogglingRedis] = useState(false);
 
   // Admin sections configuration
   const adminSections = [
@@ -40,6 +42,13 @@ const AdminConsoleTab = ({ onTabLoad }) => {
       endpoint: '/api/admin/environment-info'
     },
     {
+      id: 'redis-management',
+      name: 'Redis Management',
+      description: 'Manage Redis caching functionality',
+      icon: '🗄️',
+      endpoint: '/api/omnistudio/redis/status'
+    },
+    {
       id: 'server-logs',
       name: 'Server Logs',
       description: 'Recent server log entries',
@@ -61,6 +70,13 @@ const AdminConsoleTab = ({ onTabLoad }) => {
       onTabLoad();
     }
   }, [onTabLoad]);
+
+  // Update Redis enabled state when section data changes
+  useEffect(() => {
+    if (sectionData?.redisStatus?.enabled !== undefined) {
+      setRedisEnabled(sectionData.redisStatus.enabled);
+    }
+  }, [sectionData?.redisStatus?.enabled]);
 
   const loadSectionData = async (sectionId) => {
     const section = adminSections.find(s => s.id === sectionId);
@@ -133,6 +149,54 @@ const AdminConsoleTab = ({ onTabLoad }) => {
       console.error('❌ [ADMIN] Error clearing all caches:', error);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const clearPersistedCache = async (orgId) => {
+    if (!window.confirm(`Are you sure you want to clear the persisted Redis cache for organization ${orgId}? This will remove all global component data from Redis and cannot be undone.`)) {
+      return;
+    }
+
+    try {
+      setLoading(true);
+      const response = await axios.delete(`/api/redis/component-data/${orgId}`, {
+        withCredentials: true
+      });
+      
+      if (response.data.success) {
+        console.log(`✅ [ADMIN] Cleared persisted Redis cache for ${orgId}:`, response.data.data);
+        // Reload component data status
+        loadSectionData('component-data-status');
+      } else {
+        setError('Failed to clear persisted cache: ' + response.data.message);
+      }
+    } catch (error) {
+      setError('Error clearing persisted cache: ' + (error.response?.data?.message || error.message));
+      console.error(`❌ [ADMIN] Error clearing persisted Redis cache for ${orgId}:`, error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRedisToggle = async (enabled) => {
+    setIsTogglingRedis(true);
+    try {
+      const response = await axios.post('/api/omnistudio/redis/toggle', {
+        enabled: enabled
+      }, {
+        withCredentials: true
+      });
+      
+      if (response.data.success) {
+        setRedisEnabled(enabled);
+        // Reload the section data to get updated status
+        loadSectionData('redis-management');
+      }
+    } catch (error) {
+      console.error('Error toggling Redis:', error);
+      setError('Error toggling Redis: ' + (error.response?.data?.message || error.message));
+    } finally {
+      setIsTogglingRedis(false);
     }
   };
 
@@ -215,6 +279,19 @@ const AdminConsoleTab = ({ onTabLoad }) => {
             >
               🗑️ Clear All Caches
             </button>
+            <button 
+              onClick={() => {
+                const orgIds = Object.keys(data.cacheStatus);
+                if (orgIds.length > 0) {
+                  clearPersistedCache(orgIds[0]);
+                }
+              }}
+              className="clear-persisted-btn"
+              disabled={loading}
+              title="Clear persisted Redis cache for the first organization"
+            >
+              🗄️ Clear Persisted Cache
+            </button>
           </div>
         )}
       </div>
@@ -228,13 +305,23 @@ const AdminConsoleTab = ({ onTabLoad }) => {
                 {cacheInfo.orgName && (
                   <div className="org-id-subtitle">ID: {orgId}</div>
                 )}
-                <button 
-                  onClick={() => clearOrgCache(orgId)}
-                  className="clear-cache-btn"
-                  disabled={loading}
-                >
-                  🗑️ Clear Cache
-                </button>
+                <div className="cache-buttons">
+                  <button 
+                    onClick={() => clearOrgCache(orgId)}
+                    className="clear-cache-btn"
+                    disabled={loading}
+                  >
+                    🗑️ Clear Cache
+                  </button>
+                  <button 
+                    onClick={() => clearPersistedCache(orgId)}
+                    className="clear-persisted-btn"
+                    disabled={loading}
+                    title="Clear persisted Redis cache for this organization"
+                  >
+                    🗄️ Clear Persisted
+                  </button>
+                </div>
               </div>
               
               <div className="cache-org-details">
@@ -393,6 +480,67 @@ const AdminConsoleTab = ({ onTabLoad }) => {
     </div>
   );
 
+  const renderRedisManagement = (data) => {
+    // Use the state from the parent component
+    const currentRedisEnabled = data?.redisStatus?.enabled ?? redisEnabled;
+
+    return (
+      <div className="admin-section-content">
+        <h3>🗄️ Redis Management</h3>
+        
+        <div className="redis-status-section">
+          <h4>Redis Status</h4>
+          
+          <div className="redis-info-grid">
+            <div className="redis-info-card">
+              <h5>Functionality Status</h5>
+              <div className="redis-status-item">
+                <span className="status-label">Enabled:</span>
+                <span className={`status-value ${currentRedisEnabled ? 'enabled' : 'disabled'}`}>
+                  {currentRedisEnabled ? '✅ Enabled' : '❌ Disabled'}
+                </span>
+              </div>
+              <div className="redis-toggle-section">
+                <button
+                  onClick={() => handleRedisToggle(!currentRedisEnabled)}
+                  className={`toggle-button ${currentRedisEnabled ? 'disable' : 'enable'}`}
+                  disabled={isTogglingRedis}
+                >
+                  {isTogglingRedis ? '⏳ Toggling...' : (currentRedisEnabled ? '🚫 Disable Redis' : '✅ Enable Redis')}
+                </button>
+              </div>
+            </div>
+            
+            <div className="redis-info-card">
+              <h5>System Status</h5>
+              <div className="redis-status-item">
+                <span className="status-label">Module Available:</span>
+                <span className={`status-value ${data?.redisStatus?.moduleExists ? 'available' : 'unavailable'}`}>
+                  {data?.redisStatus?.moduleExists ? '✅ Available' : '❌ Unavailable'}
+                </span>
+              </div>
+              <div className="redis-status-item">
+                <span className="status-label">Connection:</span>
+                <span className={`status-value ${data?.redisStatus?.available ? 'connected' : 'disconnected'}`}>
+                  {data?.redisStatus?.available ? '✅ Connected' : '❌ Disconnected'}
+                </span>
+              </div>
+            </div>
+          </div>
+          
+          <div className="redis-description">
+            <h5>What this does:</h5>
+            <ul>
+              <li><strong>Enable Redis:</strong> OmniStudio components will be cached in Redis for persistent storage across server restarts</li>
+              <li><strong>Disable Redis:</strong> Components will only be cached in memory and will be lost on server restart</li>
+              <li><strong>Note:</strong> This setting only affects new component loads, existing cached data remains unaffected</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const renderServerLogs = (data) => (
     <div className="admin-section-content">
       <h3>📋 Server Logs</h3>
@@ -477,6 +625,8 @@ const AdminConsoleTab = ({ onTabLoad }) => {
         return renderSessionInfo(sectionData);
       case 'environment-info':
         return renderEnvironmentInfo(sectionData);
+      case 'redis-management':
+        return renderRedisManagement(sectionData);
       case 'server-logs':
         return renderServerLogs(sectionData);
       default:
